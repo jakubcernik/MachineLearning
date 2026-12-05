@@ -1,12 +1,13 @@
 # MachineLearning
 460-4162/01 | Winter 2026/27
 
-## Banana ripeness baseline
+## Banana ripeness classifier
 
-This repository contains a pure-PyTorch Milestone 1 baseline. It uses the
-dataset's real folder labels and deliberately implements a custom `Dataset`,
-`DataLoader`, `nn.Module`, explicit forward/loss/backward/optimizer steps, and
-a tiny-slice overfit sanity check. No class is split or pseudo-labeled.
+This repository trains a pure-PyTorch residual CNN on the dataset's real folder
+labels. It uses stochastic image augmentation, Mixup, dropout, AdamW weight
+decay, gradient clipping, label smoothing, and linear-warmup/cosine learning
+rate scheduling. The data splits are read from the supplied train/valid/test
+folders; labels are never split or pseudo-labeled.
 
 Install dependencies:
 
@@ -21,49 +22,65 @@ export ROBOFLOW_API_KEY="35UXIlutAa1tF0GxX1ee"
 python download_dataset.py
 ```
 
-Run training:
+Run the upgraded training recipe (MPS, CUDA, or CPU are detected automatically):
 
 ```bash
-python train.py --data roboflow
+python train.py --data roboflow --epochs 15 --batch-size 64 --image-size 96 \
+  --output-dir outputs/residual_run
 ```
 
-The script writes two visualizations:
+Training is deterministic from the configured seed as far as the selected
+hardware backend allows. `run_config.json` records the seed, hyperparameters,
+class counts, device, and runtime package versions. The epoch-level CSV includes
+train/validation loss and accuracy, learning rate, and elapsed seconds.
 
-- `outputs/batch_preview.png` shows a transformed input batch with dataset
-  labels. It is the required data-pipeline inspection, not a prediction.
-- `outputs/prediction_preview.png` shows the trained model's true label versus
-  predicted label on validation images.
+The run directory contains:
 
-Training also writes:
+- `best_model.pt`, selected by lowest validation loss, and `run_summary.json`;
+- `metrics.csv` and `learning_curves.png`;
+- validation/test confusion matrices and per-class validation metrics in the
+  summary;
+- `top_failure_cases.csv` (20 highest per-image validation losses) and
+  `top_failure_cases.png` (the five hardest examples);
+- `batch_preview.png` and `prediction_preview.png`.
 
-- `outputs/best_model.pt`, selected by lowest validation loss;
-- `outputs/metrics.csv`, containing loss and accuracy for every epoch;
-- `outputs/validation_confusion_matrix.png`;
-- `outputs/test_confusion_matrix.png` when a test split is provided.
+Generate the editable PowerPoint presentation from a completed run:
+
+```bash
+python make_presentation.py --run-dir outputs/residual_run --baseline-metrics outputs/metrics.csv
+```
+
+The presentation compares the saved baseline validation metrics with the new
+run, explains the architecture and training recipe, and includes the actual
+learning curves and failure-case inspection. To rerun faster for a smoke test,
+set `--epochs 1 --sanity-steps 2` and use a separate output directory.
 
 
 How does it work?
 
-1. Discover class folders and create integer labels
-2. Create train, validation, and test datasets
-3. Create DataLoaders
-4. Inspect one transformed training batch
-5. Run the tiny overfit sanity check
-6. Initialize a fresh CNN
-7. Train on training batches
-8. Evaluate on validation batches
-9. Save the best validation checkpoint
-10. Stop early if validation stops improving
-11. Reload the best checkpoint
-12. Evaluate on validation and test data
-13. Save metrics, confusion matrices, and previews
+1. Discover class folders and create integer labels.
+2. Build train, validation, and test loaders and inspect an augmented batch.
+3. Check that the network can overfit a deterministic 16-image slice.
+4. Train the residual CNN with Mixup and regularization.
+5. Evaluate each epoch, schedule the learning rate, and save the best checkpoint.
+6. Reload the best checkpoint and evaluate validation and test splits.
+7. Save curves, confusion matrices, and ranked high-loss validation examples.
 
 
-During training:
-1. The model uses its current weights to make predictions.
-2. The loss compares predictions with the correct labels.
-3. `loss.backward()` calculates how each weight contributed to the error.
-4. `optimizer.step()` adjusts the weights to reduce that error.
+Failure review should consider both the confusion matrix and the saved images.
+Rare classes have fewer examples, and ripeness stages can be visually adjacent;
+check high-loss samples for ambiguous appearance, occlusion, lighting, and
+possible folder-label noise before drawing conclusions about individual cases.
 
-output = input × weight + bias
+## Recorded run
+
+The checked local run in `outputs/residual_run` used seed 42 on MPS and reached
+94.7% validation accuracy (best epoch 12) and 92.9% test accuracy. The saved
+baseline's best validation accuracy was 85.5%. On validation, `unripe` was the
+weakest class (77.4% F1 from 31 examples). The five highest-loss images
+repeatedly confused `rotten` with `overripe`; visual inspection suggests
+continuous color/spotting differences, image noise, and tight crops obscure the
+boundary. `top_failure_cases.csv` and the confusion matrix provide the evidence
+behind this interpretation. These are one seeded run, not a statistical
+benchmark; backend operations may not be bitwise deterministic.
 
