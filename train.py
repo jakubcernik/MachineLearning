@@ -1,5 +1,3 @@
-"""Pure-PyTorch baseline for a folder-structured banana dataset."""
-
 from __future__ import annotations
 
 import argparse
