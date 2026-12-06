@@ -19,6 +19,9 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+ORDINAL_CLASS_ORDER = [
+    "freshunripe", "unripe", "freshripe", "ripe", "overripe", "rotten"
+]
 
 
 def seed_everything(seed: int) -> None:
@@ -171,11 +174,72 @@ class ResidualBlock(nn.Module):
         return self.activation(self.layers(inputs) + self.shortcut(inputs))
 
 
+class OrdinalHead(nn.Module):
+    """Cumulative-link head with monotonically increasing class thresholds."""
+
+    def __init__(self, input_features: int, number_of_classes: int) -> None:
+        super().__init__()
+        self.score = nn.Linear(input_features, 1)
+        self.first_threshold = nn.Parameter(torch.zeros(1))
+        self.threshold_steps = nn.Parameter(torch.zeros(number_of_classes - 2))
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        increments = nn.functional.softplus(self.threshold_steps)
+        thresholds = torch.cat((
+            self.first_threshold,
+            self.first_threshold + torch.cumsum(increments, dim=0),
+        ))
+        return self.score(features) - thresholds.unsqueeze(0)
+
+
+class OrdinalBCELoss(nn.Module):
+    """Binary cross entropy over cumulative rank thresholds."""
+
+    def __init__(self, number_of_classes: int) -> None:
+        super().__init__()
+        self.register_buffer(
+            "thresholds", torch.arange(number_of_classes - 1), persistent=False
+        )
+
+    def forward(self, logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        targets = (labels.unsqueeze(1) > self.thresholds).to(logits.dtype)
+        return nn.functional.binary_cross_entropy_with_logits(logits, targets)
+
+
+def decode_predictions(
+    logits: torch.Tensor,
+    ordinal: bool,
+    class_names: list[str] | None = None,
+) -> torch.Tensor:
+    if ordinal:
+        return (logits.sigmoid() > 0.5).sum(dim=1)
+    if class_names is not None and set(class_names) == set(ORDINAL_CLASS_ORDER):
+        rank_indices = torch.tensor(
+            [class_names.index(name) for name in ORDINAL_CLASS_ORDER],
+            device=logits.device,
+        )
+        ranked_probabilities = logits.softmax(dim=1).index_select(1, rank_indices)
+        median_rank = (ranked_probabilities.cumsum(dim=1) < 0.5).sum(dim=1)
+        return rank_indices[median_rank]
+    return logits.argmax(dim=1)
+
+
+def ordinal_class_probabilities(logits: torch.Tensor) -> torch.Tensor:
+    cumulative = logits.sigmoid()
+    first = 1 - cumulative[:, :1]
+    middle = cumulative[:, :-1] - cumulative[:, 1:]
+    last = cumulative[:, -1:]
+    return torch.cat((first, middle, last), dim=1).clamp_min(0)
+
+
 class ResidualCNN(nn.Module):
     """Compact residual image classifier with normalization and dropout."""
 
-    def __init__(self, number_of_classes: int, dropout: float = 0.3) -> None:
+    def __init__(
+        self, number_of_classes: int, dropout: float = 0.3, ordinal: bool = False
+    ) -> None:
         super().__init__()
+        self.ordinal = ordinal
         self.stem = nn.Sequential(
             nn.Conv2d(3, 16, 3, padding=1, bias=False),
             nn.BatchNorm2d(16),
@@ -190,14 +254,20 @@ class ResidualCNN(nn.Module):
             ResidualBlock(64, 128, stride=2),
         )
         self.pool = nn.AdaptiveAvgPool2d(1)
-        self.classifier = nn.Sequential(
-            nn.Flatten(),
-            nn.Dropout(dropout),
-            nn.Linear(128, number_of_classes),
+        self.ordinal_head = OrdinalHead(128, number_of_classes) if ordinal else None
+        self.classifier = (
+            nn.Identity() if ordinal else nn.Sequential(
+                nn.Flatten(),
+                nn.Dropout(dropout),
+                nn.Linear(128, number_of_classes),
+            )
         )
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        return self.classifier(self.pool(self.stages(self.stem(inputs))))
+        features = self.pool(self.stages(self.stem(inputs)))
+        if self.ordinal_head is not None:
+            return self.ordinal_head(torch.flatten(features, start_dim=1))
+        return self.classifier(features)
 
 
 def run_epoch(
@@ -207,6 +277,8 @@ def run_epoch(
     device: torch.device,
     optimizer: torch.optim.Optimizer | None,
     mixup_alpha: float = 0.0,
+    ordinal: bool = False,
+    class_names: list[str] | None = None,
 ) -> tuple[float, float]:
     training = optimizer is not None
     model.train(training)
@@ -234,7 +306,9 @@ def run_epoch(
             nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
         total_loss += loss.item() * labels.size(0)
-        correct += (predictions.argmax(dim=1) == labels).sum().item()
+        correct += (
+            decode_predictions(predictions, ordinal, class_names) == labels
+        ).sum().item()
         total += labels.size(0)
     return total_loss / total, correct / total
 
@@ -245,7 +319,8 @@ def evaluate(
     loader: DataLoader[tuple[torch.Tensor, torch.Tensor]],
     loss_function: nn.Module,
     device: torch.device,
-    number_of_classes: int,
+    ordinal: bool = False,
+    class_names: list[str] | None = None,
 ) -> tuple[float, float, np.ndarray, np.ndarray]:
     """Evaluate loss, accuracy, predictions, and labels without gradients."""
     model.eval()
@@ -258,7 +333,7 @@ def evaluate(
         images, labels = images.to(device), labels.to(device)
         predictions = model(images)
         loss = loss_function(predictions, labels)
-        predicted_labels = predictions.argmax(dim=1)
+        predicted_labels = decode_predictions(predictions, ordinal, class_names)
         total_loss += loss.item() * labels.size(0)
         correct += (predicted_labels == labels).sum().item()
         total += labels.size(0)
@@ -272,13 +347,19 @@ def evaluate(
     )
 
 
+def confusion_counts(
+    predictions: np.ndarray, labels: np.ndarray, number_of_classes: int
+) -> np.ndarray:
+    confusion = np.zeros((number_of_classes, number_of_classes), dtype=np.int64)
+    np.add.at(confusion, (labels, predictions), 1)
+    return confusion
+
+
 def class_metrics(
     predictions: np.ndarray, labels: np.ndarray, number_of_classes: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Calculate per-class precision, recall, and F1 without sklearn."""
-    confusion = np.zeros((number_of_classes, number_of_classes), dtype=np.int64)
-    for label, prediction in zip(labels, predictions):
-        confusion[label, prediction] += 1
+    confusion = confusion_counts(predictions, labels, number_of_classes)
     precision = np.divide(
         np.diag(confusion), confusion.sum(axis=0),
         out=np.zeros(number_of_classes, dtype=float),
@@ -297,6 +378,18 @@ def class_metrics(
     return precision, recall, f1
 
 
+def ordinal_metrics(
+    predictions: np.ndarray, labels: np.ndarray, class_names: list[str]
+) -> tuple[float, float] | None:
+    """Measure rank error when labels match the defined ripeness progression."""
+    if set(class_names) != set(ORDINAL_CLASS_ORDER):
+        return None
+    rank_by_name = {name: rank for rank, name in enumerate(ORDINAL_CLASS_ORDER)}
+    ranks = np.asarray([rank_by_name[name] for name in class_names])
+    rank_errors = np.abs(ranks[predictions] - ranks[labels])
+    return float(rank_errors.mean()), float((rank_errors <= 1).mean())
+
+
 def save_confusion_matrix(
     predictions: np.ndarray,
     labels: np.ndarray,
@@ -306,9 +399,7 @@ def save_confusion_matrix(
 ) -> None:
     """Save a labeled confusion matrix with true classes as rows."""
     number_of_classes = len(class_names)
-    confusion = np.zeros((number_of_classes, number_of_classes), dtype=np.int64)
-    for label, prediction in zip(labels, predictions):
-        confusion[label, prediction] += 1
+    confusion = confusion_counts(predictions, labels, number_of_classes)
     figure, axis = plt.subplots(figsize=(7, 6))
     image = axis.imshow(confusion, cmap="Blues")
     figure.colorbar(image, ax=axis)
@@ -348,13 +439,20 @@ def save_metrics_csv(
 def save_learning_curves(history: list[dict[str, float | int]], output: Path) -> None:
     """Plot train/validation loss and accuracy from the reproducible epoch log."""
     epochs = [int(row["epoch"]) for row in history]
-    figure, axes = plt.subplots(1, 2, figsize=(10, 4))
-    for axis, metric, title in zip(axes, ("loss", "accuracy"), ("Loss", "Accuracy")):
+    figure, axes = plt.subplots(1, 3, figsize=(14, 4))
+    for axis, metric, title in zip(axes[:2], ("loss", "accuracy"), ("Loss", "Accuracy")):
         axis.plot(epochs, [row[f"train_{metric}"] for row in history], label="Train")
         axis.plot(epochs, [row[f"validation_{metric}"] for row in history], label="Validation")
         axis.set(xlabel="Epoch", ylabel=title, title=title)
         axis.grid(alpha=0.25)
         axis.legend()
+    axes[2].plot(
+        epochs, [row["validation_macro_f1"] for row in history],
+        label="Validation macro-F1", color="darkgreen",
+    )
+    axes[2].set(xlabel="Epoch", ylabel="Macro-F1", title="Validation macro-F1", ylim=(0, 1))
+    axes[2].grid(alpha=0.25)
+    axes[2].legend()
     figure.tight_layout()
     output.parent.mkdir(parents=True, exist_ok=True)
     figure.savefig(output, dpi=150)
@@ -369,6 +467,7 @@ def save_failure_analysis(
     class_names: list[str],
     device: torch.device,
     output_dir: Path,
+    ordinal: bool = False,
 ) -> None:
     """Save per-image losses and a visual grid of the five hardest examples."""
     model.eval()
@@ -376,9 +475,20 @@ def save_failure_analysis(
     offset = 0
     for images, labels in loader:
         logits = model(images.to(device))
-        losses = nn.functional.cross_entropy(logits, labels.to(device), reduction="none")
-        probabilities = logits.softmax(dim=1)
-        predicted = logits.argmax(dim=1).cpu().tolist()
+        if ordinal:
+            threshold_indices = torch.arange(logits.size(1), device=device)
+            targets = (labels.to(device).unsqueeze(1) > threshold_indices).to(logits.dtype)
+            losses = nn.functional.binary_cross_entropy_with_logits(
+                logits, targets, reduction="none"
+            ).mean(dim=1)
+        else:
+            losses = nn.functional.cross_entropy(
+                logits, labels.to(device), reduction="none"
+            )
+        probabilities = (
+            ordinal_class_probabilities(logits) if ordinal else logits.softmax(dim=1)
+        )
+        predicted = decode_predictions(logits, ordinal, class_names).cpu().tolist()
         confidence = probabilities.max(dim=1).values.cpu().tolist()
         for batch_index, (label, prediction, score, loss) in enumerate(
             zip(labels.tolist(), predicted, confidence, losses.cpu().tolist())
@@ -428,6 +538,9 @@ def overfit_sanity_check(
     model: nn.Module,
     dataset: Dataset[tuple[torch.Tensor, int]],
     device: torch.device,
+    loss_function: nn.Module,
+    ordinal: bool = False,
+    class_names: list[str] | None = None,
     steps: int = 50,
 ) -> tuple[float, float]:
     """Verify gradients and label alignment on a tiny deterministic slice."""
@@ -436,7 +549,6 @@ def overfit_sanity_check(
         torch.utils.data.Subset(dataset, range(count)), batch_size=count, shuffle=True
     )
     optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
-    loss_function = nn.CrossEntropyLoss()
     model.train()
     for _ in range(steps):
         images, labels = next(iter(loader))
@@ -445,7 +557,10 @@ def overfit_sanity_check(
         loss = loss_function(model(images), labels)
         loss.backward()
         optimizer.step()
-    return run_epoch(model, loader, loss_function, device, None)
+    return run_epoch(
+        model, loader, loss_function, device, None,
+        ordinal=ordinal, class_names=class_names,
+    )
 
 
 def save_batch_preview(
@@ -473,11 +588,14 @@ def save_prediction_preview(
     class_names: list[str],
     device: torch.device,
     output: Path,
+    ordinal: bool = False,
 ) -> None:
     """Save model predictions separately from the data-pipeline preview."""
     model.eval()
     images, labels = next(iter(loader))
-    predictions = model(images.to(device)).argmax(dim=1).cpu()
+    predictions = decode_predictions(
+        model(images.to(device)), ordinal, class_names
+    ).cpu()
     columns = min(4, images.size(0))
     figure, axes = plt.subplots(1, columns, figsize=(3 * columns, 3))
     axes = np.atleast_1d(axes)
@@ -511,6 +629,16 @@ def main() -> None:
     parser.add_argument("--weight-decay", type=float, default=1e-2)
     parser.add_argument("--dropout", type=float, default=0.3)
     parser.add_argument("--warmup-epochs", type=int, default=2)
+    parser.add_argument(
+        "--loss-type", choices=("cross-entropy", "ordinal"), default="cross-entropy"
+    )
+    parser.add_argument(
+        "--selection-metric", choices=("auto", "validation-loss", "rank-mae"),
+        default="auto",
+    )
+    parser.add_argument(
+        "--class-weighting", choices=("none", "sqrt-inverse"), default="none"
+    )
     parser.add_argument("--preview", type=Path, default=Path("outputs/batch_preview.png"))
     parser.add_argument(
         "--prediction-preview",
@@ -520,6 +648,8 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
+    if args.loss_type == "ordinal" and args.class_weighting != "none":
+        parser.error("--class-weighting applies only to --loss-type cross-entropy")
 
     seed_everything(args.seed)
     device = torch.device(
@@ -528,6 +658,48 @@ def main() -> None:
         else "cpu"
     )
     train_samples, validation_samples, test_samples, class_names = collect_samples(args.data)
+    if args.loss_type == "ordinal":
+        if set(class_names) != set(ORDINAL_CLASS_ORDER):
+            raise ValueError(
+                "Ordinal loss requires exactly these classes: "
+                + ", ".join(ORDINAL_CLASS_ORDER)
+            )
+        rank_by_name = {name: rank for rank, name in enumerate(ORDINAL_CLASS_ORDER)}
+
+        def rank_samples(
+            samples: list[tuple[Path, int, str]],
+        ) -> list[tuple[Path, int, str]]:
+            return [(path, rank_by_name[name], name) for path, _, name in samples]
+
+        train_samples = rank_samples(train_samples)
+        validation_samples = rank_samples(validation_samples)
+        test_samples = rank_samples(test_samples)
+        class_names = ORDINAL_CLASS_ORDER.copy()
+    if args.selection_metric == "auto":
+        args.selection_metric = (
+            "rank-mae"
+            if set(class_names) == set(ORDINAL_CLASS_ORDER)
+            else "validation-loss"
+        )
+        print(f"checkpoint selection metric: {args.selection_metric}")
+    train_class_counts = np.bincount(
+        [label for _, label, _ in train_samples], minlength=len(class_names)
+    )
+    class_weights = None
+    if args.class_weighting == "sqrt-inverse":
+        raw_weights = 1 / np.sqrt(train_class_counts)
+        raw_weights /= raw_weights.mean()
+        class_weights = torch.tensor(raw_weights, dtype=torch.float32, device=device)
+        print("class weights:", dict(zip(class_names, raw_weights.round(3).tolist())))
+    if args.loss_type == "ordinal":
+        print("ordinal class order:", " -> ".join(class_names))
+        training_loss_function = OrdinalBCELoss(len(class_names)).to(device)
+        evaluation_loss_function = OrdinalBCELoss(len(class_names)).to(device)
+    else:
+        training_loss_function = nn.CrossEntropyLoss(
+            weight=class_weights, label_smoothing=0.05
+        )
+        evaluation_loss_function = nn.CrossEntropyLoss(label_smoothing=0.05)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     print_class_counts(train_samples, class_names, "train")
     print_class_counts(validation_samples, class_names, "validation")
@@ -559,13 +731,15 @@ def main() -> None:
     print(f"saved transformed batch preview to {args.preview}")
 
     sanity_dataset = BananaDataset(train_samples[:16], args.image_size)
-    sanity_model = ResidualCNN(len(class_names), args.dropout).to(device)
+    ordinal = args.loss_type == "ordinal"
+    sanity_model = ResidualCNN(len(class_names), args.dropout, ordinal=ordinal).to(device)
     sanity_loss, sanity_accuracy = overfit_sanity_check(
-        sanity_model, sanity_dataset, device, args.sanity_steps
+        sanity_model, sanity_dataset, device, training_loss_function,
+        ordinal=ordinal, class_names=class_names, steps=args.sanity_steps,
     )
     print(f"overfit check: loss={sanity_loss:.4f}, accuracy={sanity_accuracy:.1%}")
 
-    model = ResidualCNN(len(class_names), args.dropout).to(device)
+    model = ResidualCNN(len(class_names), args.dropout, ordinal=ordinal).to(device)
     optimizer = torch.optim.AdamW(
         model.parameters(), lr=1e-3, weight_decay=args.weight_decay
     )
@@ -578,9 +752,9 @@ def main() -> None:
         return 0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * min(progress, 1)))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, learning_rate_factor)
-    loss_function = nn.CrossEntropyLoss(label_smoothing=0.05)
     history: list[dict[str, float | int]] = []
     best_validation_loss = float("inf")
+    best_selection_score = float("inf")
     best_epoch = 0
     epochs_without_improvement = 0
     best_model_path = args.output_dir / "best_model.pt"
@@ -588,10 +762,19 @@ def main() -> None:
         epoch_started = time.perf_counter()
         current_learning_rate = optimizer.param_groups[0]["lr"]
         train_loss, train_accuracy = run_epoch(
-            model, train_loader, loss_function, device, optimizer, args.mixup_alpha
+            model, train_loader, training_loss_function, device, optimizer,
+            args.mixup_alpha, ordinal, class_names,
         )
-        validation_loss, validation_accuracy, _, _ = evaluate(
-            model, validation_loader, loss_function, device, len(class_names)
+        validation_loss, validation_accuracy, validation_predictions, validation_labels = evaluate(
+            model, validation_loader, evaluation_loss_function, device,
+            ordinal, class_names,
+        )
+        _, _, epoch_f1 = class_metrics(
+            validation_predictions, validation_labels, len(class_names)
+        )
+        validation_macro_f1 = float(epoch_f1.mean())
+        validation_rank_metrics = ordinal_metrics(
+            validation_predictions, validation_labels, class_names
         )
         history.append({
             "epoch": epoch,
@@ -600,25 +783,50 @@ def main() -> None:
             "train_accuracy": train_accuracy,
             "validation_loss": validation_loss,
             "validation_accuracy": validation_accuracy,
+            "validation_macro_f1": validation_macro_f1,
+            "validation_rank_mae": (
+                validation_rank_metrics[0] if validation_rank_metrics else ""
+            ),
+            "validation_within_one_accuracy": (
+                validation_rank_metrics[1] if validation_rank_metrics else ""
+            ),
             "epoch_seconds": time.perf_counter() - epoch_started,
         })
+        rank_log = (
+            f"rank_mae={validation_rank_metrics[0]:.3f}; "
+            f"within_one={validation_rank_metrics[1]:.1%}; "
+            if validation_rank_metrics else ""
+        )
         print(
             f"epoch {epoch:02d}: train loss={train_loss:.4f} acc={train_accuracy:.1%}; "
             f"validation loss={validation_loss:.4f} acc={validation_accuracy:.1%}; "
+            f"macro_f1={validation_macro_f1:.1%}; "
+            f"{rank_log}"
             f"lr={current_learning_rate:.2e}; "
             f"seconds={history[-1]['epoch_seconds']:.1f}"
         )
-        if validation_loss < best_validation_loss:
-            best_validation_loss = validation_loss
+        if args.selection_metric == "rank-mae":
+            if validation_rank_metrics is None:
+                raise ValueError("rank-mae selection requires the known ripeness class order")
+            selection_score = validation_rank_metrics[0]
+        else:
+            selection_score = validation_loss
+        if selection_score < best_selection_score:
+            best_selection_score = selection_score
             best_epoch = epoch
             epochs_without_improvement = 0
+            best_validation_loss = validation_loss
             torch.save({
                 "model_state_dict": model.state_dict(),
                 "class_names": class_names,
                 "image_size": args.image_size,
                 "model_name": "ResidualCNN",
+                "loss_type": args.loss_type,
+                "class_order": class_names,
                 "epoch": epoch,
                 "validation_loss": validation_loss,
+                "selection_metric": args.selection_metric,
+                "selection_score": selection_score,
             }, best_model_path)
         else:
             epochs_without_improvement += 1
@@ -633,7 +841,21 @@ def main() -> None:
         "model": "ResidualCNN",
         "optimizer": "AdamW",
         "scheduler": "linear warmup + cosine decay",
-        "loss": "cross entropy with label smoothing",
+        "loss": (
+            "cumulative ordinal binary cross entropy"
+            if ordinal
+            else "sqrt-inverse-frequency weighted cross entropy with label smoothing"
+            if class_weights is not None
+            else "cross entropy with label smoothing"
+        ),
+        "loss_type": args.loss_type,
+        "selection_metric": args.selection_metric,
+        "ordinal_class_order": class_names if ordinal else None,
+        "class_weighting": args.class_weighting,
+        "class_weights": (
+            dict(zip(class_names, class_weights.cpu().tolist()))
+            if class_weights is not None else None
+        ),
         "device": str(device),
         "torch_version": torch.__version__,
         "numpy_version": np.__version__,
@@ -647,12 +869,20 @@ def main() -> None:
         json.dump(run_config, file, indent=2)
     checkpoint = torch.load(best_model_path, map_location=device, weights_only=True)
     model.load_state_dict(checkpoint["model_state_dict"])
-    print(f"best checkpoint: epoch {best_epoch}, validation loss={best_validation_loss:.4f}")
+    print(
+        f"best checkpoint: epoch {best_epoch}, "
+        f"{args.selection_metric}={best_selection_score:.4f}, "
+        f"validation loss={best_validation_loss:.4f}"
+    )
     validation_loss, validation_accuracy, validation_predictions, validation_labels = evaluate(
-        model, validation_loader, loss_function, device, len(class_names)
+        model, validation_loader, evaluation_loss_function, device,
+        ordinal, class_names,
     )
     precision, recall, f1 = class_metrics(
         validation_predictions, validation_labels, len(class_names)
+    )
+    validation_rank_metrics = ordinal_metrics(
+        validation_predictions, validation_labels, class_names
     )
     for index, name in enumerate(class_names):
         print(
@@ -665,15 +895,25 @@ def main() -> None:
         "Validation confusion matrix",
     )
     save_failure_analysis(
-        model, validation_loader, validation_samples, class_names, device, args.output_dir
+        model, validation_loader, validation_samples, class_names, device,
+        args.output_dir, ordinal,
     )
     test_loss = None
     test_accuracy = None
+    test_macro_f1 = None
+    test_rank_metrics = None
     if test_loader is not None:
         test_loss, test_accuracy, test_predictions, test_labels = evaluate(
-            model, test_loader, loss_function, device, len(class_names)
+            model, test_loader, evaluation_loss_function, device,
+            ordinal, class_names,
         )
-        print(f"test loss={test_loss:.4f} acc={test_accuracy:.1%}")
+        _, _, test_f1 = class_metrics(test_predictions, test_labels, len(class_names))
+        test_macro_f1 = float(test_f1.mean())
+        test_rank_metrics = ordinal_metrics(test_predictions, test_labels, class_names)
+        print(
+            f"test loss={test_loss:.4f} acc={test_accuracy:.1%} "
+            f"macro_f1={test_macro_f1:.1%}"
+        )
         save_confusion_matrix(
             test_predictions, test_labels, class_names,
             args.output_dir / "test_confusion_matrix.png",
@@ -681,11 +921,23 @@ def main() -> None:
         )
     summary = {
         "best_epoch": best_epoch,
+        "selection_metric": args.selection_metric,
+        "best_selection_score": best_selection_score,
         "best_validation_loss": best_validation_loss,
         "validation_loss": validation_loss,
         "validation_accuracy": validation_accuracy,
+        "validation_macro_f1": float(f1.mean()),
+        "validation_rank_mae": (
+            validation_rank_metrics[0] if validation_rank_metrics else None
+        ),
+        "validation_within_one_accuracy": (
+            validation_rank_metrics[1] if validation_rank_metrics else None
+        ),
         "test_loss": test_loss,
         "test_accuracy": test_accuracy,
+        "test_macro_f1": test_macro_f1,
+        "test_rank_mae": test_rank_metrics[0] if test_rank_metrics else None,
+        "test_within_one_accuracy": test_rank_metrics[1] if test_rank_metrics else None,
         "class_names": class_names,
         "validation_class_metrics": {
             name: {
@@ -699,7 +951,7 @@ def main() -> None:
     with (args.output_dir / "run_summary.json").open("w") as file:
         json.dump(summary, file, indent=2)
     save_prediction_preview(
-        model, validation_loader, class_names, device, args.prediction_preview
+        model, validation_loader, class_names, device, args.prediction_preview, ordinal
     )
     print(f"saved model prediction preview to {args.prediction_preview}")
     print(f"saved learning curves and top-loss validation cases to {args.output_dir}")
