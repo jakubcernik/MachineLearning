@@ -86,18 +86,15 @@ The run directory contains:
   `top_failure_cases.png` (the five hardest examples);
 - `batch_preview.png` and `prediction_preview.png`.
 
-Generate the editable PowerPoint presentation from a completed run:
+Generate the single beginner-friendly PowerPoint presentation:
 
 ```bash
-python make_presentation.py --run-dir outputs/ce_rank_mae
+python make_presentation.py
 ```
 
-This builds the nine-slide, 7-10 minute defense deck with the problem setup,
-tensor shapes, loss-function rationale, train/eval behavior, ablation results,
-rank-MAE evaluation, and top-loss failure cases. It reads the saved runs in
-`outputs/residual_run`, `outputs/weighted_ce`, `outputs/ordinal_run`, and
-`outputs/ce_rank_mae`. Override the corresponding `--*-run-dir` options if
-those runs are stored elsewhere.
+This writes `outputs/banana_ripeness_defense.pptx`, a concise eight-slide deck in
+Czech covering the dataset, image preparation, model, loss function, class
+imbalance, results, and common failure cases.
 
 
 How does it work?
